@@ -19,6 +19,9 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URL;
 import java.util.Collections;
+import java.util.ArrayDeque;
+import java.util.Arrays;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -42,6 +45,7 @@ import software.amazon.awssdk.auth.credentials.InstanceProfileCredentialsProvide
 import software.amazon.awssdk.auth.credentials.ProfileCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.SystemPropertyCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsErrorDetails;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -50,6 +54,7 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sts.StsClient;
 import software.amazon.awssdk.services.sts.auth.StsAssumeRoleCredentialsProvider;
 import software.amazon.awssdk.services.sts.model.GetCallerIdentityResponse;
+import software.amazon.awssdk.services.sts.model.StsException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -601,6 +606,90 @@ public class MSKCredentialProviderTest {
 
         Mockito.verify(mockEc2CredsProvider, times(numExceptions)).resolveIdentity();
         Mockito.verifyNoMoreInteractions(mockEc2CredsProvider);
+    }
+
+    @Test
+    public void testStsThrottlingIsRetriedAfterAnEarlierSuccess() {
+        ScriptedCredentialsProvider delegate = new ScriptedCredentialsProvider(
+            null, stsException(400, "Throttling"), null);
+        MSKCredentialProvider provider = new MSKCredentialProvider(
+            Collections.singletonList(delegate), false, null, 3, 1, false);
+
+        provider.resolveCredentials();
+        AwsCredentials credentials = provider.resolveCredentials();
+
+        assertEquals(ACCESS_KEY_VALUE, credentials.accessKeyId());
+        assertEquals(3, delegate.calls);
+    }
+
+    @Test
+    public void testStsServerErrorIsRetriedAfterAnEarlierSuccess() {
+        ScriptedCredentialsProvider delegate = new ScriptedCredentialsProvider(
+            null, stsException(503, "ServiceUnavailable"), stsException(503, "ServiceUnavailable"), null);
+        MSKCredentialProvider provider = new MSKCredentialProvider(
+            Collections.singletonList(delegate), false, null, 3, 1, false);
+
+        provider.resolveCredentials();
+        AwsCredentials credentials = provider.resolveCredentials();
+
+        assertEquals(ACCESS_KEY_VALUE, credentials.accessKeyId());
+        assertEquals(4, delegate.calls);
+    }
+
+    @Test
+    public void testStsThrottlingStopsAtMaxRetries() {
+        ScriptedCredentialsProvider delegate = new ScriptedCredentialsProvider(
+            null, stsException(400, "Throttling"), stsException(400, "Throttling"), stsException(400, "Throttling"),
+            null);
+        MSKCredentialProvider provider = new MSKCredentialProvider(
+            Collections.singletonList(delegate), false, null, 1, 1, false);
+
+        provider.resolveCredentials();
+        assertThrows(StsException.class, provider::resolveCredentials);
+        assertEquals(3, delegate.calls);
+    }
+
+    @Test
+    public void testNonRetryableStsErrorIsNotRetried() {
+        ScriptedCredentialsProvider delegate = new ScriptedCredentialsProvider(
+            null, stsException(403, "AccessDenied"), null);
+        MSKCredentialProvider provider = new MSKCredentialProvider(
+            Collections.singletonList(delegate), false, null, 3, 1, false);
+
+        provider.resolveCredentials();
+        assertThrows(StsException.class, provider::resolveCredentials);
+        assertEquals(2, delegate.calls);
+    }
+
+    private static StsException stsException(int statusCode, String errorCode) {
+        return (StsException) StsException.builder()
+            .statusCode(statusCode)
+            .message(errorCode)
+            .awsErrorDetails(AwsErrorDetails.builder().errorCode(errorCode).errorMessage(errorCode).build())
+            .build();
+    }
+
+    /**
+     * Returns credentials for each null step and throws each exception step, in order. As the only
+     * provider in the chain, it is the one the chain keeps reusing after the first success.
+     */
+    private static class ScriptedCredentialsProvider implements AwsCredentialsProvider {
+        private final Deque<Object> script = new ArrayDeque<>();
+        private int calls;
+
+        ScriptedCredentialsProvider(RuntimeException... steps) {
+            Arrays.stream(steps).forEach(step -> script.add(step == null ? (Object) "ok" : step));
+        }
+
+        @Override
+        public AwsCredentials resolveCredentials() {
+            calls++;
+            Object step = script.poll();
+            if (step instanceof RuntimeException) {
+                throw (RuntimeException) step;
+            }
+            return AwsBasicCredentials.create(ACCESS_KEY_VALUE, SECRET_KEY_VALUE);
+        }
     }
 
     private void testEc2CredsWithRetriableErrorsCustomRetry(int numExceptions) {
