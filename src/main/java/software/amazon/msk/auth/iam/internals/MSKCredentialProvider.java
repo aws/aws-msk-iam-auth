@@ -34,12 +34,14 @@ import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsPr
 import software.amazon.awssdk.awscore.endpoint.DualstackEnabledProvider;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.core.exception.SdkException;
+import software.amazon.awssdk.core.exception.SdkServiceException;
 import software.amazon.awssdk.core.retry.RetryPolicy;
 import software.amazon.awssdk.core.retry.RetryPolicyContext;
 import software.amazon.awssdk.core.retry.backoff.BackoffStrategy;
 import software.amazon.awssdk.core.retry.backoff.FullJitterBackoffStrategy;
 import software.amazon.awssdk.core.retry.conditions.AndRetryCondition;
 import software.amazon.awssdk.core.retry.conditions.MaxNumberOfRetriesCondition;
+import software.amazon.awssdk.core.retry.conditions.OrRetryCondition;
 import software.amazon.awssdk.core.retry.conditions.RetryCondition;
 import software.amazon.awssdk.core.retry.conditions.RetryOnExceptionsCondition;
 import software.amazon.awssdk.profiles.ProfileFileSupplier;
@@ -175,8 +177,14 @@ public class MSKCredentialProvider implements AwsCredentialsProvider, AutoClosea
             .maxBackoffTime(Duration.ofMillis(maxBackOffTimeMs))
             .build();
         if (maxRetries > 0) {
+            // Retry client-side failures, and service errors that the SDK itself treats as
+            // retryable (throttling, 5xx), such as STS throttling AssumeRoleWithWebIdentity.
+            // Other service errors (AccessDenied, ...) still fail on the first attempt.
             RetryCondition retryCondition = AndRetryCondition.create(
-                RetryOnExceptionsCondition.create(SdkClientException.class),
+                OrRetryCondition.create(
+                    RetryOnExceptionsCondition.create(SdkClientException.class),
+                    RetryCondition.defaultRetryCondition()
+                ),
                 MaxNumberOfRetriesCondition.create(maxRetries)
             );
             this.retryPolicy = RetryPolicy.builder()
@@ -248,10 +256,14 @@ public class MSKCredentialProvider implements AwsCredentialsProvider, AutoClosea
     }
 
     private RetryPolicyContext createRetryPolicyContext(SdkException sdkException, int retriesAttempted) {
-        return RetryPolicyContext.builder()
+        RetryPolicyContext.Builder builder = RetryPolicyContext.builder()
             .exception(sdkException)
-            .retriesAttempted(retriesAttempted)
-            .build();
+            .retriesAttempted(retriesAttempted);
+        if (sdkException instanceof SdkServiceException) {
+            // The status code conditions read the code from the context, not from the exception.
+            builder.httpStatusCode(((SdkServiceException) sdkException).statusCode());
+        }
+        return builder.build();
     }
 
     private void logCallerIdentity(AwsCredentials credentials) {
